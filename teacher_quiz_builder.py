@@ -2,7 +2,7 @@ import random
 import string
 import pandas as pd
 import streamlit as st
-from supabase import create_client, Client
+from supabase import Client, create_client
 
 st.set_page_config(page_title="WI Math Quiz Builder", layout="wide")
 st.title("Wisconsin High School Math — Quiz Builder")
@@ -25,13 +25,22 @@ def load_master_questions() -> pd.DataFrame:
         .order("question_num")
         .execute()
     )
-    return pd.DataFrame(res.data)
+    df = pd.DataFrame(res.data)
+    if not df.empty:
+        df = df.dropna(subset=["standard", "question_num"]).copy()
+        df["standard"] = df["standard"].astype(str).str.strip()
+        df["question_num"] = df["question_num"].astype(int)
+    return df
+
+
+def set_random_picks(std_key: str, pool: list[int], k: int = 2) -> None:
+    st.session_state[std_key] = sorted(random.sample(pool, k=min(k, len(pool))))
 
 
 df_master = load_master_questions()
 
 if df_master.empty:
-    st.warning("No questions found in WI_Math_Questions yet. Import your CSV into Supabase first!")
+    st.warning("No questions found in `wi_math_questions` yet. Import your CSV into Supabase first.")
     st.stop()
 
 all_standards = sorted(df_master["standard"].unique().tolist())
@@ -46,11 +55,13 @@ selected_standards = st.multiselect(
 selections = {}
 preview_rows = []
 
+# Step 2: Pick 1 to 3 Questions per Standard (1–10)
 if selected_standards:
     st.subheader("Step 2: Pick 1 to 3 Questions per Standard (1–10)")
     for std in selected_standards:
         std_pool = df_master[df_master["standard"] == std]
         available_nums = sorted(std_pool["question_num"].tolist())
+        widget_key = f"pick_{std}"
 
         col1, col2 = st.columns([3, 1])
         with col1:
@@ -58,16 +69,16 @@ if selected_standards:
                 f"Questions for **{std}**",
                 options=available_nums,
                 max_selections=3,
-                key=f"pick_{std}",
+                key=widget_key,
             )
         with col2:
             st.write("")
-            if st.button("Random 2", key=f"rand_{std}"):
-                rand_picks = sorted(
-                    random.sample(available_nums, k=min(2, len(available_nums)))
-                )
-                st.session_state[f"pick_{std}"] = rand_picks
-                st.rerun()
+            st.button(
+                "Random 2",
+                key=f"rand_{std}",
+                on_click=set_random_picks,
+                args=(widget_key, available_nums, 2),
+            )
 
         if picked_nums:
             selections[std] = sorted([int(n) for n in picked_nums])
@@ -100,7 +111,6 @@ if preview_rows:
         elif not clean_code:
             st.error("Please enter a Quiz Code.")
         else:
-            # Upsert updates the quiz if the code already exists, or inserts a new one
             supabase.table("wi_assigned_quizzes").upsert(
                 {
                     "quiz_code": clean_code,
