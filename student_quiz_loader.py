@@ -1,86 +1,123 @@
-from datetime import datetime
-import json
+import random
+import string
 import pandas as pd
 import streamlit as st
-from streamlit_gsheets import GSheetsConnection
+from supabase import Client, create_client
 
-conn = st.connection("gsheets", type=GSheetsConnection)
+st.set_page_config(page_title="WI Math Quiz Builder", layout="wide")
+st.title("Wisconsin High School Math — Quiz Builder")
+
+
+@st.cache_resource
+def init_connection() -> Client:
+    return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+
+
+supabase = init_connection()
 
 
 @st.cache_data(ttl=300)
 def load_master_questions() -> pd.DataFrame:
-    df = conn.read(worksheet="Master_Questions")
-    df = df.dropna(subset=["standard", "question_num"])
-    df["question_num"] = df["question_num"].astype(int)
+    res = (
+        supabase.table("wi_math_questions")
+        .select("*")
+        .order("standard")
+        .order("question_num")
+        .execute()
+    )
+    df = pd.DataFrame(res.data)
+    if not df.empty and "question_num" in df.columns:
+        df["question_num"] = df["question_num"].astype(int)
     return df
 
 
-def load_quiz_for_student(quiz_code: str) -> pd.DataFrame | None:
-    """Fetches the teacher's selections from Assigned_Quizzes and returns matching rows."""
-    clean_code = quiz_code.strip().upper()
-    # Short TTL (30s) so newly published quizzes appear right away without hitting rate limits
-    assigned_df = conn.read(worksheet="Assigned_Quizzes", ttl=30)
-    assigned_df = assigned_df.dropna(subset=["quiz_code"])
-
-    match = assigned_df[
-        assigned_df["quiz_code"].astype(str).str.strip().str.upper() == clean_code
-    ]
-    if match.empty:
-        return None
-
-    selections = json.loads(match.iloc[-1]["selections_json"])
-    df_master = load_master_questions()
-
-    frames = []
-    for std, nums in selections.items():
-        subset = df_master[
-            (df_master["standard"] == std) & (df_master["question_num"].isin(nums))
-        ]
-        frames.append(subset)
-
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+def set_random_picks(std_key: str, pool: list[int], k: int = 2) -> None:
+    st.session_state[std_key] = sorted(random.sample(pool, k=min(k, len(pool))))
 
 
-def save_student_result(
-    quiz_code: str,
-    student_name: str,
-    student_id: str,
-    score: int,
-    total_questions: int,
-    item_breakdown: dict,
-) -> None:
-    """Appends a student's completed quiz result to the Student_Results tab."""
-    existing_results = conn.read(worksheet="Student_Results", ttl=0)
-    existing_results = existing_results.dropna(how="all")
+df_master = load_master_questions()
 
-    new_result = pd.DataFrame(
-        [
-            {
-                "quiz_code": quiz_code.strip().upper(),
-                "student_name": student_name.strip(),
-                "student_id": str(student_id).strip(),
-                "score": score,
-                "total_questions": total_questions,
-                "item_breakdown_json": json.dumps(item_breakdown),
-                "submitted_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
-        ]
+if df_master.empty:
+    st.warning("No questions found in `wi_math_questions` yet. Import your CSV into Supabase first.")
+    st.stop()
+
+all_standards = sorted(df_master["standard"].unique().tolist())
+
+# Step 1: Pick 1 to 5 Standards
+selected_standards = st.multiselect(
+    "Step 1: Select 1 to 5 Wisconsin Math Standards",
+    options=all_standards,
+    max_selections=5,
+)
+
+selections = {}
+preview_rows = []
+
+# Step 2: Pick 1 to 3 Questions per Standard (1–10)
+if selected_standards:
+    st.subheader("Step 2: Pick 1 to 3 Questions per Standard (1–10)")
+    for std in selected_standards:
+        std_pool = df_master[df_master["standard"] == std]
+        available_nums = sorted(std_pool["question_num"].tolist())
+        widget_key = f"pick_{std}"
+
+        col1, col2 = st.columns([3, 1])
+        with col1:
+            picked_nums = st.multiselect(
+                f"Questions for **{std}**",
+                options=available_nums,
+                max_selections=3,
+                key=widget_key,
+            )
+        with col2:
+            st.write("")
+            st.button(
+                "Random 2",
+                key=f"rand_{std}",
+                on_click=set_random_picks,
+                args=(widget_key, available_nums, 2),
+            )
+
+        if picked_nums:
+            selections[std] = sorted([int(n) for n in picked_nums])
+            matched = std_pool[std_pool["question_num"].isin(picked_nums)]
+            preview_rows.append(matched)
+
+# Step 3: Preview & Save Quiz to Supabase
+if preview_rows:
+    quiz_df = pd.concat(preview_rows, ignore_index=True)
+    with st.expander(f"Preview Selected Questions ({len(quiz_df)} total)", expanded=True):
+        st.dataframe(
+            quiz_df[["standard", "question_num", "question_text", "correct_answer"]],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.subheader("Step 3: Publish Live Quiz")
+    teacher_name = st.text_input(
+        "Teacher Name / Class Period", placeholder="e.g., Mr. Schmidt - Period 2"
     )
+    default_code = "WI-" + "".join(
+        random.choices(string.ascii_uppercase + string.digits, k=4)
+    )
+    quiz_code = st.text_input("Quiz Code (share with students)", value=default_code)
 
-    updated_results = pd.concat([existing_results, new_result], ignore_index=True)
-    conn.update(worksheet="Student_Results", data=updated_results)
+    if st.button("Publish Quiz to Supabase", type="primary"):
+        clean_code = quiz_code.strip().upper()
+        if not teacher_name.strip():
+            st.error("Please enter a teacher name or class period.")
+        elif not clean_code:
+            st.error("Please enter a Quiz Code.")
+        else:
+            supabase.table("wi_assigned_quizzes").upsert(
+                {
+                    "quiz_code": clean_code,
+                    "teacher_name": teacher_name.strip(),
+                    "selections_json": selections,
+                },
+                on_conflict="quiz_code",
+            ).execute()
 
-
-# --- Example usage inside your student app ---
-url_code = st.query_params.get("quiz", "")
-entered_code = st.text_input("Enter Quiz Code:", value=url_code)
-
-if entered_code:
-    quiz_questions_df = load_quiz_for_student(entered_code)
-    if quiz_questions_df is None:
-        st.warning("Quiz code not found. Double-check with your teacher.")
-    elif quiz_questions_df.empty:
-        st.error("This quiz has no matching questions in Master_Questions.")
-    else:
-        st.success(f"Loaded {len(quiz_questions_df)} questions for {entered_code.upper()}")
-        # Pass quiz_questions_df directly into your existing question loop!
+            st.success(
+                f"Quiz **{clean_code}** is live in Supabase! Students can enter `{clean_code}` in the quiz app."
+            )
