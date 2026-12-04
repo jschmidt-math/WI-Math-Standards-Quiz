@@ -19,7 +19,7 @@ supabase = init_connection()
 @st.cache_data(ttl=300)
 def load_master_questions() -> pd.DataFrame:
     res = (
-        supabase.table("WI_Math_Questions")
+        supabase.table("wi_math_questions")
         .select("*")
         .order("standard")
         .order("question_num")
@@ -101,7 +101,7 @@ if preview_rows:
             st.error("Please enter a Quiz Code.")
         else:
             # Upsert updates the quiz if the code already exists, or inserts a new one
-            supabase.table("WI_Assigned_Quizzes").upsert(
+            supabase.table("wi_assigned_quizzes").upsert(
                 {
                     "quiz_code": clean_code,
                     "teacher_name": teacher_name.strip(),
