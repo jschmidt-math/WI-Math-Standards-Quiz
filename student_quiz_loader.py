@@ -1,11 +1,9 @@
-import random
-import string
 import pandas as pd
 import streamlit as st
 from supabase import Client, create_client
 
-st.set_page_config(page_title="WI Math Quiz Builder", layout="wide")
-st.title("Wisconsin High School Math — Quiz Builder")
+st.set_page_config(page_title="WI Math Standards Quiz", layout="centered")
+st.title("Wisconsin High School Math Quiz")
 
 
 @st.cache_resource
@@ -15,109 +13,137 @@ def init_connection() -> Client:
 
 supabase = init_connection()
 
+# 1. Student Login & Quiz Code Entry
+url_code = st.query_params.get("quiz", "")
+col1, col2 = st.columns(2)
+with col1:
+    student_name = st.text_input("Full Name")
+with col2:
+    student_id = st.text_input("Student ID")
 
-@st.cache_data(ttl=300)
-def load_master_questions() -> pd.DataFrame:
-    res = (
+quiz_code = st.text_input("Quiz Code (from your teacher)", value=url_code).strip().upper()
+
+if not quiz_code:
+    st.info("Enter your name, ID, and Quiz Code above to load your quiz.")
+    st.stop()
+
+# 2. Fetch Quiz Definition & Matching Questions from Supabase
+quiz_res = (
+    supabase.table("wi_assigned_quizzes")
+    .select("teacher_name, selections_json")
+    .eq("quiz_code", quiz_code)
+    .execute()
+)
+
+if not quiz_res.data:
+    st.error(f"Quiz code `{quiz_code}` was not found. Double-check with your teacher.")
+    st.stop()
+
+quiz_info = quiz_res.data[0]
+st.caption(f"Assigned by: **{quiz_info['teacher_name']}** | Code: **{quiz_code}**")
+
+selections = quiz_info["selections_json"]
+frames = []
+for std, nums in selections.items():
+    q_res = (
         supabase.table("wi_math_questions")
         .select("*")
-        .order("standard")
+        .eq("standard", std)
+        .in_("question_num", nums)
         .order("question_num")
         .execute()
     )
-    df = pd.DataFrame(res.data)
-    if not df.empty and "question_num" in df.columns:
-        df["question_num"] = df["question_num"].astype(int)
-    return df
+    if q_res.data:
+        frames.append(pd.DataFrame(q_res.data))
 
-
-def set_random_picks(std_key: str, pool: list[int], k: int = 2) -> None:
-    st.session_state[std_key] = sorted(random.sample(pool, k=min(k, len(pool))))
-
-
-df_master = load_master_questions()
-
-if df_master.empty:
-    st.warning("No questions found in `wi_math_questions` yet. Import your CSV into Supabase first.")
+if not frames:
+    st.error("No questions matched this quiz in `wi_math_questions`.")
     st.stop()
 
-all_standards = sorted(df_master["standard"].unique().tolist())
+questions_df = pd.concat(frames, ignore_index=True)
 
-# Step 1: Pick 1 to 5 Standards
-selected_standards = st.multiselect(
-    "Step 1: Select 1 to 5 Wisconsin Math Standards",
-    options=all_standards,
-    max_selections=5,
-)
+# 3. Render Quiz Form
+with st.form("wi_quiz_form"):
+    student_answers = {}
+    for idx, row in questions_df.iterrows():
+        st.markdown(f"### Question {idx + 1} (`{row['standard']}`)")
+        st.markdown(row["question_text"])
 
-selections = {}
-preview_rows = []
+        if pd.notna(row.get("image_url")) and str(row["image_url"]).strip():
+            st.image(str(row["image_url"]).strip())
 
-# Step 2: Pick 1 to 3 Questions per Standard (1–10)
-if selected_standards:
-    st.subheader("Step 2: Pick 1 to 3 Questions per Standard (1–10)")
-    for std in selected_standards:
-        std_pool = df_master[df_master["standard"] == std]
-        available_nums = sorted(std_pool["question_num"].tolist())
-        widget_key = f"pick_{std}"
+        options = {}
+        for letter, col_name in [
+            ("A", "option_a"),
+            ("B", "option_b"),
+            ("C", "option_c"),
+            ("D", "option_d"),
+            ("E", "option_e"),
+        ]:
+            val = row.get(col_name)
+            if pd.notna(val) and str(val).strip():
+                options[letter] = f"{letter}) {val}"
 
-        col1, col2 = st.columns([3, 1])
-        with col1:
-            picked_nums = st.multiselect(
-                f"Questions for **{std}**",
-                options=available_nums,
-                max_selections=3,
-                key=widget_key,
-            )
-        with col2:
-            st.write("")
-            st.button(
-                "Random 2",
-                key=f"rand_{std}",
-                on_click=set_random_picks,
-                args=(widget_key, available_nums, 2),
-            )
-
-        if picked_nums:
-            selections[std] = sorted([int(n) for n in picked_nums])
-            matched = std_pool[std_pool["question_num"].isin(picked_nums)]
-            preview_rows.append(matched)
-
-# Step 3: Preview & Save Quiz to Supabase
-if preview_rows:
-    quiz_df = pd.concat(preview_rows, ignore_index=True)
-    with st.expander(f"Preview Selected Questions ({len(quiz_df)} total)", expanded=True):
-        st.dataframe(
-            quiz_df[["standard", "question_num", "question_text", "correct_answer"]],
-            use_container_width=True,
-            hide_index=True,
+        choice = st.radio(
+            f"Select answer for Question {idx + 1}:",
+            options=list(options.keys()),
+            format_func=lambda k, opts=options: opts[k],
+            index=None,
+            key=f"q_{idx}",
         )
+        student_answers[idx] = choice
+        st.divider()
 
-    st.subheader("Step 3: Publish Live Quiz")
-    teacher_name = st.text_input(
-        "Teacher Name / Class Period", placeholder="e.g., Mr. Schmidt - Period 2"
-    )
-    default_code = "WI-" + "".join(
-        random.choices(string.ascii_uppercase + string.digits, k=4)
-    )
-    quiz_code = st.text_input("Quiz Code (share with students)", value=default_code)
+    submitted = st.form_submit_button("Submit Quiz", type="primary")
 
-    if st.button("Publish Quiz to Supabase", type="primary"):
-        clean_code = quiz_code.strip().upper()
-        if not teacher_name.strip():
-            st.error("Please enter a teacher name or class period.")
-        elif not clean_code:
-            st.error("Please enter a Quiz Code.")
-        else:
-            supabase.table("wi_assigned_quizzes").upsert(
+# 4. Grade & Save Results to wi_quiz_submissions
+if submitted:
+    if not student_name.strip() or not student_id.strip():
+        st.error("Please enter both your Full Name and Student ID before submitting.")
+    elif any(ans is None for ans in student_answers.values()):
+        st.warning("Please answer every question before submitting.")
+    else:
+        score = 0
+        breakdown = []
+        for idx, row in questions_df.iterrows():
+            chosen = student_answers[idx]
+            correct = str(row["correct_answer"]).strip().upper()
+            is_correct = chosen == correct
+            if is_correct:
+                score += 1
+            breakdown.append(
                 {
-                    "quiz_code": clean_code,
-                    "teacher_name": teacher_name.strip(),
-                    "selections_json": selections,
-                },
-                on_conflict="quiz_code",
-            ).execute()
-
-            st.success(
-                f"Quiz **{clean_code}** is live in Supabase! Students can enter `{clean_code}` in the quiz app."
+                    "standard": row["standard"],
+                    "question_num": int(row["question_num"]),
+                    "chosen": chosen,
+                    "correct": correct,
+                    "is_correct": is_correct,
+                }
             )
+
+        total = len(questions_df)
+        pct = f"{round((score / total) * 100, 1)}%"
+
+        supabase.table("wi_quiz_submissions").insert(
+            {
+                "quiz_code": quiz_code,
+                "student_name": student_name.strip(),
+                "student_id": student_id.strip(),
+                "score": score,
+                "total_questions": total,
+                "percentage": pct,
+                "details_json": breakdown,
+            }
+        ).execute()
+
+        st.success(f"Submitted! You scored **{score} / {total}** ({pct}).")
+
+        with st.expander("Review Your Answers", expanded=True):
+            for idx, item in enumerate(breakdown):
+                row = questions_df.iloc[idx]
+                icon = "✅" if item["is_correct"] else "❌"
+                st.markdown(
+                    f"{icon} **Q{idx + 1} (`{item['standard']}`)** — Your answer: **{item['chosen']}** | Correct: **{item['correct']}**"
+                )
+                if pd.notna(row.get("rationale")) and str(row["rationale"]).strip():
+                    st.caption(row["rationale"])
