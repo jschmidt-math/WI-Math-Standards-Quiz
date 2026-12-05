@@ -15,6 +15,23 @@ def init_connection() -> Client:
 
 supabase = init_connection()
 
+# Optional domain filter to narrow the 153 standards
+domains = ["All Domains"] + sorted(
+    df_master["standard"].apply(lambda s: ".".join(s.split(".")[:2])).unique().tolist()
+)
+selected_domain = st.selectbox("Filter by Domain (or type directly in Step 1)", domains)
+
+if selected_domain == "All Domains":
+    filtered_standards = all_standards
+else:
+    filtered_standards = [s for s in all_standards if s.startswith(selected_domain + ".")]
+
+# Step 1: Pick 1 to 5 Standards
+selected_standards = st.multiselect(
+    "Step 1: Select 1 to 5 Wisconsin Math Standards (type to search)",
+    options=filtered_standards,
+    max_selections=5,
+)
 
 @st.cache_data(ttl=300)
 def load_master_questions() -> pd.DataFrame:
@@ -23,6 +40,7 @@ def load_master_questions() -> pd.DataFrame:
         .select("*")
         .order("standard")
         .order("question_num")
+        .range(0, 4999)
         .execute()
     )
     df = pd.DataFrame(res.data)
