@@ -18,15 +18,27 @@ supabase = init_connection()
 
 @st.cache_data(ttl=300)
 def load_master_questions() -> pd.DataFrame:
-    res = (
-        supabase.table("wi_math_questions")
-        .select("*")
-        .order("standard")
-        .order("question_num")
-        .range(0, 4999)
-        .execute()
-    )
-    df = pd.DataFrame(res.data)
+    all_rows = []
+    batch_size = 1000
+    offset = 0
+
+    while True:
+        res = (
+            supabase.table("wi_math_questions")
+            .select("*")
+            .order("standard")
+            .order("question_num")
+            .range(offset, offset + batch_size - 1)
+            .execute()
+        )
+        if not res.data:
+            break
+        all_rows.extend(res.data)
+        if len(res.data) < batch_size:
+            break
+        offset += batch_size
+
+    df = pd.DataFrame(all_rows)
     if not df.empty:
         df = df.dropna(subset=["standard", "question_num"]).copy()
         df["standard"] = df["standard"].astype(str).str.strip()
