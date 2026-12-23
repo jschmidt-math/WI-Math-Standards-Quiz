@@ -1,4 +1,5 @@
 import random
+import re
 import string
 import pandas as pd
 import streamlit as st
@@ -14,6 +15,25 @@ def init_connection() -> Client:
 
 
 supabase = init_connection()
+
+
+def extract_youtube_id(url_or_id: str) -> str:
+    text = url_or_id.strip()
+    if len(text) == 11 and "/" not in text and "?" not in text:
+        return text
+    match = re.search(r"(?:v=|youtu\.be/|embed/|shorts/)([A-Za-z0-9_-]{11})", text)
+    return match.group(1) if match else text
+
+
+def parse_timestamp(ts_str: str) -> int:
+    ts_str = str(ts_str).strip()
+    if ":" in ts_str:
+        parts = [int(p) for p in ts_str.split(":")]
+        if len(parts) == 2:
+            return parts[0] * 60 + parts[1]
+        if len(parts) == 3:
+            return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return int(ts_str)
 
 
 @st.cache_data(ttl=300)
@@ -47,7 +67,7 @@ def load_master_questions() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=60)
-def load_quizzes_and_submissions() -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_quizzes_and_submissions() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     quizzes_res = supabase.table("wi_assigned_quizzes").select("*").execute()
     quizzes_df = pd.DataFrame(quizzes_res.data)
 
@@ -69,7 +89,11 @@ def load_quizzes_and_submissions() -> tuple[pd.DataFrame, pd.DataFrame]:
         offset += batch_size
 
     subs_df = pd.DataFrame(all_subs)
-    return quizzes_df, subs_df
+
+    vid_comp_res = supabase.table("wi_video_completions").select("*").execute()
+    vid_comp_df = pd.DataFrame(vid_comp_res.data)
+
+    return quizzes_df, subs_df, vid_comp_df
 
 
 df_master = load_master_questions()
@@ -78,16 +102,20 @@ if df_master.empty:
     st.warning("No questions found in `wi_math_questions`.")
     st.stop()
 
-tab_build, tab_results = st.tabs(
-    ["📝 Build & Assign Quiz", "📊 Student Results & Standards Mastery"]
+all_standards = sorted(df_master["standard"].unique().tolist())
+
+tab_build, tab_results, tab_videos = st.tabs(
+    [
+        "📝 Build & Assign Quiz",
+        "📊 Student Results & Standards Mastery",
+        "🎥 Manage Reteach Videos",
+    ]
 )
 
 # ==============================================================================
 # TAB 1: BUILD & ASSIGN QUIZ
 # ==============================================================================
 with tab_build:
-    all_standards = sorted(df_master["standard"].unique().tolist())
-
     domains = ["All Domains"] + sorted(
         df_master["standard"].apply(lambda s: ".".join(s.split(".")[:2])).unique().tolist()
     )
@@ -200,12 +228,11 @@ with tab_results:
             st.cache_data.clear()
             st.rerun()
 
-    quizzes_df, subs_df = load_quizzes_and_submissions()
+    quizzes_df, subs_df, vid_comp_df = load_quizzes_and_submissions()
 
     if subs_df.empty:
         st.info("No student quiz submissions recorded yet. Once students submit a quiz, results will appear here.")
     else:
-        # Build friendly quiz labels: "WI-ABCD — Mr. Schmidt - Hour 3"
         quiz_label_map = {"ALL": "All Quizzes (Department-Wide Mastery)"}
         if not quizzes_df.empty and "quiz_code" in quizzes_df.columns:
             for _, qrow in quizzes_df.iterrows():
@@ -247,7 +274,6 @@ with tab_results:
                 | filtered_subs["student_id"].astype(str).str.lower().str.contains(student_search)
             ]
 
-        # Sort chronologically if id or created_at exists
         sort_col = "created_at" if "created_at" in filtered_subs.columns else "id"
         if sort_col in filtered_subs.columns:
             filtered_subs = filtered_subs.sort_values(sort_col)
@@ -264,7 +290,6 @@ with tab_results:
         if filtered_subs.empty:
             st.warning("No submissions match the current filter.")
         else:
-            # Unpack details_json into row-per-question-attempt records
             item_records = []
             for _, srow in filtered_subs.iterrows():
                 details = srow.get("details_json")
@@ -285,7 +310,6 @@ with tab_results:
 
             items_df = pd.DataFrame(item_records)
 
-            # Top KPI Summary Metrics
             avg_pct = (
                 (filtered_subs["score"].sum() / filtered_subs["total_questions"].sum()) * 100
                 if filtered_subs["total_questions"].sum() > 0
@@ -302,9 +326,7 @@ with tab_results:
 
             st.divider()
 
-            # ------------------------------------------------------------------
             # SECTION 1: STANDARD-BY-STANDARD MASTERY BREAKDOWN
-            # ------------------------------------------------------------------
             st.markdown("### 1. Standard-by-Standard Mastery Breakdown")
             if not items_df.empty:
                 std_summary = (
@@ -344,30 +366,43 @@ with tab_results:
                     hide_index=True,
                 )
 
-                # Small-Group Intervention Helper
+                # Small-Group Intervention Helper + Video Completion Badges
                 with st.expander("🎯 Intervention Groups: Students Scoring Below 80% by Standard"):
                     stu_std = (
-                        items_df.groupby(["standard", "student_name", "student_id"], as_index=False)
+                        items_df.groupby(["quiz_code", "standard", "student_name", "student_id"], as_index=False)
                         .agg(correct=("is_correct", "sum"), total=("is_correct", "count"))
                     )
                     stu_std["pct"] = ((stu_std["correct"] / stu_std["total"]) * 100).round(0).astype(int)
                     needs_help = stu_std[stu_std["pct"] < 80].sort_values(["standard", "pct", "student_name"])
+
+                    def video_badge(q_code: str, s_id: str, std_code: str) -> str:
+                        if vid_comp_df.empty:
+                            return "⏳ No video logged"
+                        m = vid_comp_df[
+                            (vid_comp_df["quiz_code"] == q_code)
+                            & (vid_comp_df["student_id"] == s_id)
+                            & (vid_comp_df["standard"] == std_code)
+                        ]
+                        if m.empty:
+                            return "⏳ Not watched"
+                        r = m.iloc[0]
+                        if bool(r["completed"]):
+                            return "✅ Video Done"
+                        return f"▶️ {r['checkpoints_completed']}/{r['total_checkpoints']} CPs"
 
                     if needs_help.empty:
                         st.success("All students scored 80% or higher on every assessed standard!")
                     else:
                         for std_code, grp in needs_help.groupby("standard"):
                             student_list = ", ".join(
-                                f"**{r['student_name']}** ({r['correct']}/{r['total']} — {r['pct']}%)"
+                                f"**{r['student_name']}** ({r['correct']}/{r['total']} — {r['pct']}% | {video_badge(r['quiz_code'], r['student_id'], std_code)})"
                                 for _, r in grp.iterrows()
                             )
                             st.markdown(f"- **`{std_code}`**: {student_list}")
 
             st.divider()
 
-            # ------------------------------------------------------------------
             # SECTION 2: GRADEBOOK & STUDENT-BY-STANDARD MASTERY TABLE
-            # ------------------------------------------------------------------
             st.markdown("### 2. Gradebook & Student Mastery Report (Parent & Teacher Export)")
 
             gradebook_base = filtered_subs[
@@ -383,7 +418,6 @@ with tab_results:
             ]
 
             if not items_df.empty:
-                # Calculate each student's % mastery per standard
                 stu_std_pivot = (
                     items_df.groupby(["quiz_code", "student_id", "standard"], as_index=False)
                     .agg(correct=("is_correct", "sum"), total=("is_correct", "count"))
@@ -430,9 +464,7 @@ with tab_results:
 
             st.divider()
 
-            # ------------------------------------------------------------------
             # SECTION 3: QUESTION & DISTRACTOR ITEM ANALYSIS
-            # ------------------------------------------------------------------
             st.markdown("### 3. Question & Distractor Item Analysis")
             if not items_df.empty:
                 q_stats = (
@@ -444,7 +476,6 @@ with tab_results:
                 )
                 q_stats["Accuracy_%"] = ((q_stats["Correct"] / q_stats["Attempts"]) * 100).round(1)
 
-                # Tally choice distribution (A, B, C, D, E) per question
                 choice_counts = (
                     items_df.groupby(["standard", "question_num", "chosen"])
                     .size()
@@ -483,3 +514,83 @@ with tab_results:
 
                 st.caption("Sorted from lowest accuracy to highest to highlight missed concepts first.")
                 st.dataframe(item_analysis, use_container_width=True, hide_index=True)
+
+# ==============================================================================
+# TAB 3: MANAGE RETEACH VIDEOS
+# ==============================================================================
+with tab_videos:
+    st.subheader("Assign Interactive Reteach Videos to Wisconsin Standards")
+    st.caption("When a student scores below 80% on a standard, their matching video automatically appears after submitting the quiz.")
+
+    target_std = st.selectbox("Select Standard", options=all_standards, key="vid_std_select")
+    vid_url = st.text_input("YouTube URL or Video ID", placeholder="e.g., https://youtu.be/ZtTO8uUGy2Y")
+    vid_title = st.text_input("Lesson Title", placeholder="e.g., Solving Multi-Step Equations Reteach")
+
+    num_cps = st.number_input("Number of Checkpoint Questions", min_value=1, max_value=10, value=4, step=1)
+
+    default_times = ["2:20", "4:11", "6:40", "8:43"]
+    checkpoints = []
+
+    for i in range(int(num_cps)):
+        with st.expander(f"Checkpoint {i + 1}", expanded=(i == 0)):
+            default_t = default_times[i] if i < len(default_times) else f"{(i + 1) * 2}:00"
+            t_col, q_col = st.columns([1, 3])
+            with t_col:
+                ts_val = st.text_input("Timestamp (MM:SS)", value=default_t, key=f"cp_t_{i}")
+            with q_col:
+                q_val = st.text_input("Question", placeholder="What is the first step?", key=f"cp_q_{i}")
+
+            o1, o2 = st.columns(2)
+            with o1:
+                opt_a = st.text_input("Option A", key=f"cp_oa_{i}")
+                opt_c = st.text_input("Option C", key=f"cp_oc_{i}")
+            with o2:
+                opt_b = st.text_input("Option B", key=f"cp_ob_{i}")
+                opt_d = st.text_input("Option D", key=f"cp_od_{i}")
+
+            c_col, h_col = st.columns([1, 2])
+            with c_col:
+                correct_letter = st.selectbox("Correct Answer", ["A", "B", "C", "D"], key=f"cp_c_{i}")
+            with h_col:
+                hint_val = st.text_input("Hint (shown if wrong)", key=f"cp_h_{i}")
+
+            opts = [opt_a, opt_b, opt_c, opt_d]
+            clean_opts = [o for o in opts if o.strip()]
+            correct_idx = ["A", "B", "C", "D"].index(correct_letter)
+
+            if q_val.strip() and len(clean_opts) >= 2:
+                checkpoints.append(
+                    {
+                        "time": parse_timestamp(ts_val),
+                        "question": q_val.strip(),
+                        "options": clean_opts,
+                        "correct_index": min(correct_idx, len(clean_opts) - 1),
+                        "hint": hint_val.strip(),
+                    }
+                )
+
+    if st.button("💾 Save Reteach Video to Supabase", type="primary"):
+        yt_id = extract_youtube_id(vid_url)
+        if not yt_id:
+            st.error("Please enter a valid YouTube URL or 11-character video ID.")
+        elif not checkpoints:
+            st.error("Please fill out at least one checkpoint question with 2+ options.")
+        else:
+            supabase.table("wi_standard_videos").upsert(
+                {
+                    "standard": target_std,
+                    "youtube_id": yt_id,
+                    "title": vid_title.strip() or f"Reteach: {target_std}",
+                    "checkpoints_json": checkpoints,
+                },
+                on_conflict="standard",
+            ).execute()
+            st.success(f"Saved reteach video for **`{target_std}`** (`{yt_id}`) with {len(checkpoints)} checkpoints!")
+
+    st.divider()
+    st.markdown("### Saved Reteach Videos")
+    existing_vids = supabase.table("wi_standard_videos").select("standard, title, youtube_id").order("standard").execute()
+    if existing_vids.data:
+        st.dataframe(pd.DataFrame(existing_vids.data), use_container_width=True, hide_index=True)
+    else:
+        st.info("No reteach videos saved yet.")
